@@ -42,20 +42,36 @@ class AutoGradePhase1BackendTests(TestCase):
         }
         return jwt.encode(claims, 'test-only-jwt-secret-with-at-least-32-bytes', algorithm='HS256')
 
-    def test_asag_evaluator_service_direct(self):
+    def test_asag_evaluator_ranks_answers_sensibly(self):
         ref = "Polymorphism allows objects of different classes to respond to the same interface."
-        stu_good = "Polymorphism is when objects of different classes share the same common interface."
-        stu_poor = "It is a programming method."
+        good = evaluate_answer(
+            reference_answer=ref,
+            student_answer="Polymorphism is when objects of different classes share the same common interface.",
+            max_marks=10.0,
+        )
+        poor = evaluate_answer(
+            reference_answer=ref, student_answer="It is a programming method.", max_marks=10.0,
+        )
+        wrong = evaluate_answer(
+            reference_answer=ref,
+            student_answer="Polymorphism means a class cannot share an interface with other classes.",
+            max_marks=10.0,
+        )
 
-        eval_good = evaluate_answer(reference_answer=ref, student_answer=stu_good, max_marks=10.0)
-        self.assertGreaterEqual(eval_good['awarded_marks'], 7.0)
-        self.assertGreaterEqual(eval_good['percentage'], 70.0)
-        self.assertIn('fact_results', eval_good)
-        self.assertIn('nli', eval_good)
-        self.assertGreaterEqual(eval_good['supported'], 1)
+        for result in (good, poor, wrong):
+            self.assertIn('fact_results', result)
+            self.assertIn('nli', result)
+            self.assertGreaterEqual(result['awarded_marks'], 0.0)
+            self.assertLessEqual(result['awarded_marks'], 10.0)
 
-        eval_poor = evaluate_answer(reference_answer=ref, student_answer=stu_poor, max_marks=10.0)
-        self.assertLess(eval_poor['awarded_marks'], 6.0)
+        # A good paraphrase beats a vague answer, which beats a contradicting one.
+        self.assertGreater(good['awarded_marks'], poor['awarded_marks'])
+        self.assertGreater(poor['awarded_marks'], wrong['awarded_marks'])
+
+        # The contradicting answer is flagged; the vague one is missing the fact.
+        self.assertEqual(wrong['contradicted'], 1)
+        self.assertEqual(poor['missing'], 1)
+        self.assertEqual(good['missing'] + good['contradicted'], 0)
 
     def test_missing_or_invalid_token_returns_401(self):
         anonymous = APIClient()

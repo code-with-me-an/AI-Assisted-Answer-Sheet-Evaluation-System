@@ -1,1149 +1,397 @@
 # AI-Assisted Answer Sheet Evaluation System
 
-> **Current infrastructure:** Supabase Auth and Supabase PostgreSQL are the
-> production architecture. Django connects directly to Supabase through
-> `DATABASE_URL`; Docker Compose contains only frontend and backend services.
-> The legacy local-PostgreSQL references below are superseded by the concise
-> [Supabase setup guide](docs/SUPABASE_SETUP.md).
+A web application that helps teachers evaluate student answers consistently. A teacher
+creates an exam with reference answers, enters student answers, and the system scores
+each answer by checking it against the reference facts. The teacher can then review and
+finalize every mark.
 
-An AI-assisted system for evaluating student answer sheets efficiently and consistently.
+> **Status (December 2026):** the app runs locally with Docker Compose against a hosted
+> Supabase project. It is **not deployed anywhere yet**; the deployment plan is in
+> [section 14](#14-deployment-plan-not-live-yet). Day-to-day work happens on the
+> `pre-production` branch (see [section 5](#5-branches-and-environments)).
 
-This README is intended for **team development**. It explains how to set up the project, run it with Docker, work on frontend/backend features, manage dependencies, use Git, and avoid environment-related issues between team members.
-
----
-
-## 1. Project Overview
-
-The **AI-Assisted Answer Sheet Evaluation System** is a full-stack web application designed to assist teachers in evaluating student answer sheets using AI-assisted evaluation.
-
-The system consists of:
-
-* A React frontend for the user interface
-* A Django backend for APIs and business logic
-* PostgreSQL for persistent application data
-* Supabase Authentication for user authentication
-* Docker and Docker Compose for a consistent development environment
+This README is for **team development**: how to run the project, how the pieces fit
+together, and how to avoid the problems that usually cost time.
 
 ---
 
-## 2. Technology Stack
+## 1. Technology stack
 
-| Component        | Technology                     |
-| ---------------- | ------------------------------ |
-| Frontend         | React + Vite                   |
-| Backend          | Django + Django REST Framework |
-| Database         | PostgreSQL 16                  |
-| Authentication   | Supabase Authentication        |
-| Containerization | Docker + Docker Compose        |
-| Version Control  | Git + GitHub                   |
+| Part             | Technology                                                        |
+| ---------------- | ----------------------------------------------------------------- |
+| Frontend         | React + Vite                                                      |
+| Backend          | Django + Django REST Framework, served by Gunicorn                |
+| Database         | PostgreSQL hosted by **Supabase** (there is no local database)    |
+| Authentication   | **Supabase Auth** (email + password); Django verifies the tokens  |
+| Local environment| Docker + Docker Compose (two services: `frontend`, `backend`)     |
+| Version control  | Git + GitHub                                                      |
 
 ---
 
-## 3. System Architecture
-
-### Main Application Architecture
+## 2. Architecture
 
 ```text
-                 ┌──────────────────────┐
-                 │       Browser        │
-                 └──────────┬───────────┘
-                            │
-                            │ HTTP
-                            ▼
-                 ┌──────────────────────┐
-                 │ React + Vite         │
-                 │ Frontend :5173       │
-                 └──────────┬───────────┘
-                            │
-                            │ API Requests
-                            ▼
-                 ┌──────────────────────┐
-                 │ Django + DRF         │
-                 │ Backend :8000        │
-                 └──────────┬───────────┘
-                            │
-                            │ Django ORM
-                            ▼
-                 ┌──────────────────────┐
-                 │ PostgreSQL 16        │
-                 │ Database :5432       │
-                 └──────────────────────┘
+ Browser
+   │
+   ▼
+ React + Vite frontend (localhost:5173)
+   │  1. sign up / sign in
+   ├───────────────────────────────►  Supabase Auth  (passwords, sessions, tokens)
+   │
+   │  2. API calls with  Authorization: Bearer <access token>
+   ▼
+ Django REST API (localhost:8000)
+   │  verifies the token, finds the teacher, runs the business logic
+   │
+   │  3. Django ORM over a TLS connection (Supabase "session pooler")
+   ▼
+ Supabase PostgreSQL
 ```
 
-### Authentication
-
-Supabase Authentication is used as part of the login/authentication workflow.
+How one request flows through the backend:
 
 ```text
-Browser
-   │
-   ▼
-React Frontend
-   │
-   │ Authentication
-   ▼
-Supabase Authentication
-
-React Frontend
-   │
-   │ Application API Requests
-   ▼
-Django Backend
-   │
-   ▼
-PostgreSQL
+config/urls.py            "api/" → evaluation/api/urls.py
+evaluation/api/urls.py    picks a view class
+evaluation/authentication.py   verifies the Supabase token → who is this teacher?
+evaluation/api/views.py   checks permissions, validates input with a serializer
+evaluation/api/serializers.py  validates / shapes the JSON
+evaluation/models.py      tables as Python classes (the ORM)
+evaluation/services/asag/ the grading engine (called by the evaluation views)
 ```
 
-The exact authentication-to-Django authorization flow should follow the implementation currently present in the project.
+Important rules:
+
+- The browser never talks to the database. It only talks to Supabase Auth and to Django.
+- Django never sees passwords. Supabase Auth owns passwords, sessions and logout.
+- Every teacher only sees their own data: queries are filtered by the logged-in teacher.
+
+### The grading engine
+
+`evaluation/services/asag/` scores an answer by splitting the reference answer into
+facts, finding the student sentence that best matches each fact, and classifying the
+match as supported, missing or contradicted.
+
+- With `sentence-transformers` installed it uses SBERT similarity and an NLI model.
+- **Without it, it falls back to a keyword/synonym matcher.** `backend/requirements.txt`
+  does **not** currently include `sentence-transformers` or `torch`, so the Docker image
+  runs the fallback. The log line `Using fallback embedding matcher` confirms this.
+  Treat the fallback as a development stand-in, not as the final grading engine.
 
 ---
 
-# 4. Project Structure
+## 2b. Security defaults
+
+These are enforced in code and covered by tests:
+
+- `DEBUG` is **off** unless `DJANGO_DEBUG=true` is set explicitly, and `DJANGO_SECRET_KEY`
+  is **required** (the app refuses to start without it).
+- Every API view requires a logged-in user by default. Tokens must have a valid
+  signature, the expected issuer (`<SUPABASE_URL>/auth/v1`), the audience
+  `authenticated`, and the `exp`, `sub`, `aud` and `iss` claims. `DEBUG` never relaxes this.
+- Missing, invalid or expired tokens return `401`.
+- Responses are JSON only. Each user is limited to 240 requests per minute, and the
+  grading endpoints to 20 per minute (`429` when exceeded).
+- Database tables must not be reachable through Supabase's public API; see
+  [docs/SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md) ("Lock down the database") for the
+  one-time SQL to run on every Supabase project.
+
+---
+
+## 3. Project structure
 
 ```text
 AI-Assisted-Answer-Sheet-Evaluation-System/
-│
-├── frontend/
-│   ├── src/
-│   ├── public/
-│   ├── package.json
-│   ├── package-lock.json
-│   └── ...
-│
 ├── backend/
 │   ├── manage.py
-│   ├── ...
-│   └── requirements.txt
-│
-├── frontend.Dockerfile
+│   ├── requirements.txt
+│   ├── config/                   settings.py, urls.py, wsgi.py
+│   └── evaluation/               the only Django app
+│       ├── models.py             tables (Teacher, Examination, Question, ...)
+│       ├── migrations/           history of table changes
+│       ├── authentication.py     Supabase token verification
+│       ├── api/                  urls.py, views.py, serializers.py
+│       ├── services/asag/        grading engine
+│       └── tests.py
+├── frontend/
+│   ├── package.json / package-lock.json
+│   └── src/
+│       ├── lib/                  api.js (API helper), supabase.js, router.jsx
+│       ├── pages/                Login, Dashboard, CreateExam, Students, Results, ...
+│       ├── components/           Navbar, PageHeader, NotificationCenter, ...
+│       └── layouts/              MainLayout
+├── docs/SUPABASE_SETUP.md        Supabase dashboard setup and lock-down
 ├── backend.Dockerfile
+├── frontend.Dockerfile
 ├── docker-compose.yml
-├── README.md
-└── .gitignore
+├── .env.example                  template; copy to .env (never commit .env)
+└── README.md
 ```
 
 ---
 
-# 5. Prerequisites
+## 4. Prerequisites
 
-Every team member should install:
-
-* Git
-* Docker Desktop
-* Docker Compose
-
-Docker Compose is included with modern Docker Desktop installations.
-
-Verify the installation:
+- Git
+- Docker with the Compose plugin (Docker Desktop, or Docker Engine on Linux)
+- A Supabase project (free tier is fine): see [docs/SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md)
 
 ```bash
+git --version
 docker --version
 docker compose version
-git --version
 ```
+
+On Linux, `docker` must work without `sudo`. If you see `permission denied ... docker.sock`:
+`sudo usermod -aG docker $USER`, then log out and back in.
 
 ---
 
-# 6. First-Time Setup
+## 5. Branches and environments
 
-## Step 1 — Clone the Repository
+| Branch           | Purpose                                                                   |
+| ---------------- | ------------------------------------------------------------------------- |
+| `main`           | Last known-good version. Do not merge half-finished work here.            |
+| `pre-production` | Integration branch: everything is merged and tested here before `main`.   |
+| feature branches | One small change each, created **from `pre-production`**.                 |
 
-```bash
-git clone https://github.com/code-with-me-an/AI-Assisted-Answer-Sheet-Evaluation-System.git
-```
-
-Enter the project:
-
-```bash
-cd AI-Assisted-Answer-Sheet-Evaluation-System
-```
+Use a **separate Supabase project for each environment** (for example `answer-sheet-preprod`
+and, later, a production one). Never point experiments at production data.
 
 ---
 
-## Step 2 — Build and Start the Project
+## 6. First-time setup
 
-Run:
+1. **Clone and switch to the working branch**
 
-```bash
-docker compose up --build -d
-```
+   ```bash
+   git clone https://github.com/code-with-me-an/AI-Assisted-Answer-Sheet-Evaluation-System.git
+   cd AI-Assisted-Answer-Sheet-Evaluation-System
+   git checkout pre-production
+   ```
 
-This command:
+2. **Prepare Supabase** (once per project): follow
+   [docs/SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md) to enable email sign-in and collect
+   the project URL, the publishable key and the database connection string.
 
-1. Reads `docker-compose.yml`
-2. Builds the required Docker images
-3. Installs project dependencies inside the containers
-4. Creates the required containers
-5. Starts the services in the background
+3. **Create your `.env`** (in the repository root, next to `docker-compose.yml`)
 
----
+   ```bash
+   cp .env.example .env
+   python3 -c "import secrets; print(secrets.token_urlsafe(50))"   # use the output as DJANGO_SECRET_KEY
+   ```
 
-## Step 3 — Run Database Migrations
+   Edit `.env` and replace every placeholder. Check that nothing was left behind:
 
-After the containers are running:
+   ```bash
+   grep -n "YOUR-\|replace-with\|USER:PASSWORD" .env      # should print nothing
+   git status                                              # .env must NOT be listed
+   ```
 
-```bash
-docker compose exec backend python manage.py migrate
-```
+4. **Build and start**
 
----
+   ```bash
+   docker compose up --build -d
+   docker compose ps
+   ```
 
-## Step 4 — Check the Services
+5. **Create the tables** (the first time, and whenever migrations are added)
 
-```bash
-docker compose ps
-```
+   ```bash
+   docker compose exec backend python manage.py migrate
+   ```
 
-Expected services:
+6. **Lock the tables down** (new Supabase projects only): run the SQL from
+   [docs/SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md), "Lock down the database".
 
-```text
-frontend
-backend
-db
-```
-
----
-
-## Step 5 — Open the Application
-
-Frontend:
-
-```text
-http://localhost:5173
-```
-
-Backend:
-
-```text
-http://localhost:8000
-```
+7. **Open the app:** <http://localhost:5173> (frontend) and <http://localhost:8000> (API).
+   Sign up with an email address Supabase is allowed to send to (see the Supabase doc).
 
 ---
 
-# 7. Docker Services
+## 7. Environment variables
 
-Docker Compose manages three main services.
+Docker Compose reads `.env` from the repository root and passes each service only the
+variables listed under its `environment:` in `docker-compose.yml`.
 
-```text
-docker-compose.yml
-       │
-       ├── frontend
-       │      └── React + Vite
-       │
-       ├── backend
-       │      └── Django + DRF
-       │
-       └── db
-              └── PostgreSQL 16
-```
+| Variable                        | Used by  | Required | Notes                                                          |
+| ------------------------------- | -------- | -------- | -------------------------------------------------------------- |
+| `VITE_SUPABASE_URL`             | frontend | yes      | Public. `https://<project-ref>.supabase.co`                    |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | frontend | yes      | Public by design. **Never** the secret / service-role key.     |
+| `VITE_API_URL`                  | frontend | no       | Default `http://localhost:8000`                                |
+| `DATABASE_URL`                  | backend  | yes      | **Secret.** Supabase *Session pooler* URI                      |
+| `DATABASE_SSLMODE`              | backend  | no       | Default `require`                                              |
+| `SUPABASE_URL`                  | backend  | yes      | Token verification keys and issuer are derived from this       |
+| `DJANGO_SECRET_KEY`             | backend  | yes      | **Secret.** Long random string; no default                     |
+| `DJANGO_DEBUG`                  | backend  | no       | Default `false`. Use `true` only for local debugging           |
+| `DJANGO_ALLOWED_HOSTS`          | backend  | no       | Comma-separated. Default `localhost,127.0.0.1`                 |
+| `CORS_ALLOWED_ORIGINS`          | backend  | no       | Comma-separated frontend origins. Default `http://localhost:5173` |
+| `SUPABASE_JWT_AUDIENCE`         | backend  | no       | Default `authenticated`                                        |
+| `SUPABASE_JWT_SECRET`           | backend  | legacy   | **Secret.** Only for old projects that still sign with HS256   |
+| `SUPABASE_JWKS_URL`, `SUPABASE_JWT_ISSUER` | backend | no | Derived from `SUPABASE_URL`; override only if needed       |
 
-### Frontend
+Rules:
 
-Runs the React/Vite application.
-
-```text
-Port: 5173
-```
-
-### Backend
-
-Runs the Django application.
-
-```text
-Port: 8000
-```
-
-### Database
-
-Runs PostgreSQL.
-
-```text
-Port: 5432
-```
-
-Inside Docker, Django connects to PostgreSQL using the service name:
-
-```text
-db
-```
-
-Do not use `localhost` for the PostgreSQL hostname from inside the Django container.
+- Anything starting with `VITE_` ends up **inside the browser bundle**. Never give a secret a `VITE_` name.
+- Never commit `.env`, database passwords, JWT secrets or Supabase secret / service-role keys.
+- Vite reads `VITE_*` values when it starts (dev) or builds (production), not at runtime in the browser.
 
 ---
 
-# 8. Important Docker Commands
+## 8. Daily commands
 
-## Start the project
+| Task                                | Command                                                      |
+| ----------------------------------- | ------------------------------------------------------------ |
+| Start in the background             | `docker compose up -d`                                       |
+| Stop                                | `docker compose down`                                        |
+| Status                              | `docker compose ps`                                          |
+| Follow backend logs                 | `docker compose logs -f backend`                             |
+| Follow frontend logs                | `docker compose logs -f frontend`                            |
+| Run migrations                      | `docker compose exec backend python manage.py migrate`      |
+| Create a migration after model edits| `docker compose exec backend python manage.py makemigrations`|
+| Run the tests                       | `docker compose exec backend python manage.py test`         |
+| Django system check                 | `docker compose exec backend python manage.py check`        |
 
-```bash
-docker compose up -d
-```
+### What to run after which change
 
-Use this when the Docker images and configuration already exist.
+| You changed...                                    | Run                                          |
+| ------------------------------------------------- | -------------------------------------------- |
+| Python code or Django settings                    | `docker compose restart backend` (Gunicorn does **not** auto-reload) |
+| Frontend code                                     | nothing (Vite reloads by itself)             |
+| `.env` or `docker-compose.yml`                    | `docker compose up -d --force-recreate`      |
+| `requirements.txt`, `package.json`, a Dockerfile  | `docker compose up -d --build`               |
 
----
+`docker compose restart` does **not** re-read `.env`; a container's environment is fixed
+when it is created. Use `--force-recreate` after editing it.
 
-## Build and start
+There is no database container, so `docker compose down -v` is not needed for resets.
+To reset data, use the Supabase dashboard of your own development project.
 
-```bash
-docker compose up --build -d
-```
-
-Use this when:
-
-* `package.json` changes
-* `package-lock.json` changes
-* `requirements.txt` changes
-* Dockerfiles change
-* Docker configuration changes
-* a new dependency is added
-
----
-
-## Stop the project
-
-```bash
-docker compose down
-```
-
-This stops and removes the containers.
-
-The PostgreSQL named volume is normally preserved.
+The Django admin site is not installed, so `createsuperuser` does not exist in this project.
 
 ---
 
-## View all logs
+## 9. Running the tests
 
 ```bash
-docker compose logs -f
+docker compose exec backend python manage.py test
 ```
+
+Tests use a throw-away in-memory SQLite database; they never touch Supabase. The two
+`Could not load SentenceTransformer / CrossEncoder` lines are expected while the ML
+libraries are not installed (see "The grading engine").
 
 ---
 
-## View frontend logs
+## 10. Backend notes
 
-```bash
-docker compose logs -f frontend
-```
+- Change a model in `evaluation/models.py` → `makemigrations` → commit the generated file
+  in `evaluation/migrations/` → `migrate` on every database that should get the change.
+  Never edit or delete a migration that others have already applied.
+- Authorization uses the verified token, never an ID sent by the browser. A teacher row
+  is created automatically on the first signed-in request.
+- Every new view inherits "login required" and the per-user rate limit. Expensive views
+  should also set `throttle_scope = 'grading'` (see `api/views.py`).
+- Database connections are reused for up to 5 minutes (`conn_max_age=300`); opening a
+  fresh connection to Supabase costs more than a second from a laptop.
+- Gunicorn prints one access line per request with its duration, for example
+  `POST /api/auth/profile/ HTTP/1.1 200 0.62s`.
 
----
+## 11. Frontend notes
 
-## View backend logs
-
-```bash
-docker compose logs -f backend
-```
-
----
-
-## View database logs
-
-```bash
-docker compose logs -f db
-```
-
----
-
-## Check running containers
-
-```bash
-docker compose ps
-```
+- All API calls go through `frontend/src/lib/api.js`, which attaches the Supabase token.
+- The Vite server started by Docker Compose is a **development** server. A production
+  deployment serves the static output of `npm run build` instead.
+- Add dependencies with `npm install <package>` inside `frontend/`, then commit both
+  `package.json` and `package-lock.json` and rebuild the image (`up -d --build`).
 
 ---
 
-# 9. Dependency Management
-
-## Frontend Dependencies
-
-Frontend dependencies must be added to:
-
-```text
-frontend/package.json
-```
-
-and:
-
-```text
-frontend/package-lock.json
-```
-
-For example, Supabase:
-
-```json
-"@supabase/supabase-js": "..."
-```
-
-Do **not** depend on manually installing packages inside a running Docker container as the normal team workflow.
-
-### Correct workflow
-
-If a developer adds a package:
+## 12. Git workflow
 
 ```bash
-cd frontend
-npm install <package-name>
-```
-
-This updates:
-
-```text
-package.json
-package-lock.json
-```
-
-Then commit those files:
-
-```bash
-git add frontend/package.json frontend/package-lock.json
-git commit -m "Add frontend dependency"
-git push
-```
-
-Other team members should then:
-
-```bash
+git checkout pre-production
 git pull
-docker compose up --build -d
-```
-
-Docker rebuilds the frontend environment using the updated dependency files.
-
----
-
-## Backend Dependencies
-
-Python dependencies should be maintained through:
-
-```text
-backend/requirements.txt
-```
-
-When a new Python package is required, update the requirements file.
-
-After pulling the changes, rebuild:
-
-```bash
-docker compose up --build -d
-```
-
----
-
-# 10. Supabase Authentication
-
-The frontend uses the Supabase JavaScript client.
-
-The Supabase client is initialized from:
-
-```text
-src/lib/supabase.js
-```
-
-The application uses environment variables such as:
-
-```text
-VITE_SUPABASE_URL
-VITE_SUPABASE_PUBLISHABLE_KEY
-```
-
-These values should **not be hard-coded into source code**.
-
-Use the project's environment configuration approach for development.
-
-Never commit private secrets, service-role keys, database passwords, or other sensitive credentials to GitHub.
-
----
-
-# 11. Environment Variables
-
-Environment variables may be required for:
-
-* Supabase
-* Django
-* PostgreSQL
-* API configuration
-* other external services
-
-Before running the project, make sure the required environment variables are configured according to the current Docker Compose configuration.
-
-Do not commit secret environment files to GitHub.
-
-Typical sensitive files should be added to `.gitignore`, for example:
-
-```text
-.env
-.env.local
-.env.*.local
-```
-
-Only commit example configuration files when appropriate:
-
-```text
-.env.example
-```
-
-Example:
-
-```text
-VITE_SUPABASE_URL=your_supabase_url
-VITE_SUPABASE_PUBLISHABLE_KEY=your_supabase_publishable_key
-```
-
-Never put real credentials in `.env.example`.
-
----
-
-# 12. Django Database Management
-
-## Create migrations
-
-After changing Django models:
-
-```bash
-docker compose exec backend python manage.py makemigrations
-```
-
-Then:
-
-```bash
-docker compose exec backend python manage.py migrate
-```
-
----
-
-## Apply migrations
-
-```bash
-docker compose exec backend python manage.py migrate
-```
-
----
-
-## Create Django admin user
-
-```bash
-docker compose exec backend python manage.py createsuperuser
-```
-
----
-
-## Run Django management commands
-
-```bash
-docker compose exec backend python manage.py <command>
-```
-
-Example:
-
-```bash
-docker compose exec backend python manage.py check
-```
-
----
-
-# 13. Database Persistence
-
-PostgreSQL uses a Docker named volume.
-
-```text
-postgres_data
-```
-
-Normal:
-
-```bash
-docker compose down
-```
-
-does **not** delete the PostgreSQL volume.
-
-Therefore, your database data remains available when the containers are recreated.
-
-### WARNING
-
-The following command removes Docker volumes:
-
-```bash
-docker compose down -v
-```
-
-This can permanently delete the PostgreSQL database stored in the Docker volume.
-
-Only use it when you intentionally want to reset the database.
-
-After resetting:
-
-```bash
-docker compose up --build -d
-docker compose exec backend python manage.py migrate
-```
-
----
-
-# 14. Development Workflow
-
-Each team member should follow this general workflow.
-
-```text
-                GitHub
-                   │
-                   │ git pull
-                   ▼
-             Local Project
-                   │
-                   ▼
-            Docker Compose
-             │     │     │
-             ▼     ▼     ▼
-         Frontend Backend Database
-```
-
-### Start work
-
-First update your local repository:
-
-```bash
-git pull origin main
-```
-
-Then start Docker:
-
-```bash
-docker compose up -d
-```
-
-If dependencies or Docker configuration changed:
-
-```bash
-docker compose up --build -d
-```
-
----
-
-# 15. Frontend Development
-
-Frontend source code is located in:
-
-```text
-frontend/src/
-```
-
-Main technologies:
-
-```text
-React
-Vite
-JavaScript / JSX
-CSS
-```
-
-Typical frontend workflow:
-
-```text
-React Component
-      ↓
-User Interaction
-      ↓
-API Request
-      ↓
-Django REST API
-      ↓
-Response
-      ↓
-React UI
-```
-
-The frontend should not directly connect to PostgreSQL.
-
----
-
-# 16. Backend Development
-
-Backend source code is located in:
-
-```text
-backend/
-```
-
-Main technologies:
-
-```text
-Django
-Django REST Framework
-Python
-```
-
-Typical backend workflow:
-
-```text
-React
-  ↓
-HTTP Request
-  ↓
-Django URL
-  ↓
-View / API
-  ↓
-Business Logic
-  ↓
-Django ORM
-  ↓
-PostgreSQL
-```
-
----
-
-# 17. Database Development
-
-PostgreSQL stores persistent application data.
-
-Django should communicate with PostgreSQL through Django's database layer/ORM.
-
-The frontend should never directly access PostgreSQL credentials or connect directly to the database.
-
----
-
-# 18. Git Team Workflow
-
-Before starting work:
-
-```bash
-git pull origin main
-```
-
-Create a feature branch:
-
-```bash
-git checkout -b feature/<feature-name>
-```
-
-Example:
-
-```bash
-git checkout -b feature/login
-```
-
-Work on the feature.
-
-Check changes:
-
-```bash
-git status
-```
-
-Add changes:
-
-```bash
-git add .
-```
-
-Commit:
-
-```bash
-git commit -m "Add login authentication"
-```
-
-Push:
-
-```bash
-git push origin feature/login
-```
-
-Create a Pull Request on GitHub.
-
-After the changes are reviewed and merged, update your local `main`:
-
-```bash
-git checkout main
-git pull origin main
-```
-
----
-
-# 19. Recommended Commit Messages
-
-Use clear commit messages.
-
-Examples:
-
-```text
-Add Supabase authentication
-Fix login page
-Add exam creation API
-Add student dashboard
-Update result evaluation UI
-Fix PostgreSQL configuration
-Update Docker frontend setup
-Add answer sheet upload API
-```
-
-Avoid unclear commits such as:
-
-```text
-changes
-update
-fix
-final
-new
-test
-```
-
----
-
-# 20. Before Pushing Code
-
-Before pushing your changes:
-
-### Check Git status
-
-```bash
-git status
-```
-
-### Check your changes
-
-```bash
-git diff
-```
-
-### Make sure secrets are not being committed
-
-Check that files such as:
-
-```text
-.env
-.env.local
-```
-
-are not included.
-
-### Test the application
-
-```bash
-docker compose ps
-```
-
-Check the frontend:
-
-```text
-http://localhost:5173
-```
-
-Check the backend:
-
-```text
-http://localhost:8000
-```
-
-Then commit and push.
-
----
-
-# 21. Common Problems
-
-## Problem: Package cannot be found
-
-Example:
-
-```text
-Failed to resolve import "@supabase/supabase-js"
-```
-
-First make sure the dependency exists in:
-
-```text
-frontend/package.json
-```
-
-Then rebuild:
-
-```bash
-docker compose up --build -d
-```
-
-Do not rely on manually installing packages inside the running container.
-
----
-
-## Problem: Frontend container is not running
-
-Check:
-
-```bash
-docker compose ps
-```
-
-Then inspect logs:
-
-```bash
-docker compose logs -f frontend
-```
-
----
-
-## Problem: Backend is not running
-
-```bash
-docker compose logs -f backend
-```
-
----
-
-## Problem: Database connection error
-
-Check:
-
-```bash
-docker compose logs -f db
-```
-
-Also verify that Django uses the Docker service name:
-
-```text
-db
-```
-
-for the PostgreSQL hostname.
-
----
-
-## Problem: Changes are not appearing
-
-Try rebuilding:
-
-```bash
-docker compose up --build -d
-```
-
-For a complete container recreation:
-
-```bash
-docker compose down
-docker compose up --build -d
-```
-
----
-
-# 22. Important Rule: Do Not Modify Another Developer's Work Without Coordination
-
-Because multiple team members work on the same repository:
-
-* Pull before starting work.
-* Work on a separate branch.
-* Avoid directly modifying another member's feature.
-* Communicate before changing shared configuration.
-* Do not commit secrets.
-* Do not commit generated files unnecessarily.
-* Resolve merge conflicts carefully.
-* Test the project after merging major changes.
-
----
-
-# 23. Development Environment Principle
-
-The project uses Docker to reduce differences between developers' computers.
-
-The goal is:
-
-```text
-Developer A
-     │
-     ▼
-Docker Environment
-     │
-     ▼
-Same dependencies
-Same services
-Same ports
-Same database setup
-     ▲
-     │
-Docker Environment
-     ▲
-     │
-Developer B
-```
-
-Therefore, the repository should contain the configuration necessary to reproduce the development environment.
-
-Dependencies should be declared in project files such as:
-
-```text
-frontend/package.json
-frontend/package-lock.json
-backend/requirements.txt
-docker-compose.yml
-frontend.Dockerfile
-backend.Dockerfile
-```
-
----
-
-# 24. Complete First-Time Setup
-
-For a new team member:
-
-```bash
-git clone https://github.com/code-with-me-an/AI-Assisted-Answer-Sheet-Evaluation-System.git
-
-cd AI-Assisted-Answer-Sheet-Evaluation-System
-
-docker compose up --build -d
-
-docker compose exec backend python manage.py migrate
-
-docker compose ps
-```
-
-Then open:
-
-```text
-http://localhost:5173
-```
-
----
-
-# 25. Daily Development Workflow
-
-For normal development:
-
-```bash
-git checkout main
-
-git pull origin main
-
-docker compose up -d
-```
-
-If dependencies/configuration changed:
-
-```bash
-docker compose up --build -d
-```
-
-Work on your feature:
-
-```bash
-git checkout -b feature/<feature-name>
-```
-
-After completing the work:
-
-```bash
-git status
-git add .
+git checkout -b fix/short-description        # or feature/short-description
+# ... edit, then test:
+docker compose exec backend python manage.py test
+git status                                   # .env must NOT be listed
+git add <the files you changed>              # avoid "git add ."
 git commit -m "Describe the change"
-git push origin feature/<feature-name>
+git push -u origin fix/short-description
 ```
 
-Then create a Pull Request.
+Open a pull request **into `pre-production`**, merge it, then `git checkout pre-production && git pull`.
+Promote `pre-production` to `main` only when the whole deployment has been checked.
+
+Good commit messages say what changed: `Return 401 instead of 500 for missing tokens`,
+`Reuse database connections for 5 minutes`. Avoid `fix`, `update`, `changes`, `final`.
+
+If a real secret is ever committed, treat it as leaked: **rotate it first** (new database
+password, new keys), then worry about cleaning the history.
 
 ---
 
-# 26. Overall Development Flow
+## 13. Troubleshooting
 
-```text
-                     GitHub Repository
-                            │
-                            │ git clone / git pull
-                            ▼
-                   Local Project Folder
-                            │
-                            ▼
-                   Docker Compose
-                            │
-          ┌─────────────────┼─────────────────┐
-          │                 │                 │
-          ▼                 ▼                 ▼
-     Frontend            Backend           Database
-     React/Vite          Django            PostgreSQL
-       :5173               :8000              :5432
-          │                 │
-          │ HTTP/API        │
-          └────────►────────┘
-                            │
-                            ▼
-                       Application
-                            │
-                            ▼
-                  AI Evaluation Workflow
-                            │
-                            ▼
-                     Results / Reports
-```
+| Symptom                                              | Likely cause / fix                                                                  |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `DATABASE_URL must be set` or `DJANGO_SECRET_KEY must be set` | Variable missing from `.env`, or you ran compose from the wrong folder. Then `up -d --force-recreate`. |
+| `password authentication failed`                     | Wrong database password in `DATABASE_URL` (special characters must be URL-encoded). |
+| `Tenant or user not found`                           | Project paused, wrong pooler host, or username without the project ref. Copy host and username from Supabase **Connect → Session pooler** (the `aws-<n>` number in the host can change). |
+| API returns `500` with no details                    | `DEBUG` is off on purpose. Read the real error: `docker compose logs --tail 50 backend`. |
+| API returns `401` after signing in                   | Token rejected: check `SUPABASE_URL`, and whether the project uses legacy HS256 (needs `SUPABASE_JWT_SECRET`). |
+| Browser shows a CORS error                           | Add the frontend origin to `CORS_ALLOWED_ORIGINS`, then `up -d --force-recreate`.   |
+| Code change has no effect                            | Backend: `docker compose restart backend`. Dockerfile / requirements: rebuild.      |
+| "Email address not authorized" on sign-up            | Supabase's built-in email sender only delivers to your own team; see the Supabase doc. |
+| Supabase logs show `pg_pgrst_no_exposed_schemas` errors, or `curl` to the REST API returns `PGRST002` | Expected when the Data API is disabled. Harmless. |
+| First request after a restart takes 2-4 seconds      | Each worker opens its first database connection and loads signing keys. Normal.     |
+| `permission denied ... docker.sock`                  | Add your user to the `docker` group (section 4).                                    |
 
 ---
 
-# 27. Key Rules for the Team
+## 14. Deployment plan (not live yet)
 
-1. **Use Docker Compose to run the project.**
-2. **Keep dependencies in `package.json` and `requirements.txt`.**
-3. **Do not manually install project dependencies inside running containers as the normal workflow.**
-4. **Rebuild Docker after dependency or Docker configuration changes.**
-5. **Never commit secrets or private credentials.**
-6. **Use Git branches for feature development.**
-7. **Pull the latest changes before starting work.**
-8. **Do not use `docker compose down -v` unless you intentionally want to delete the PostgreSQL volume.**
-9. **Frontend communicates with Django through APIs.**
-10. **Django communicates with PostgreSQL.**
-11. **Do not connect the React frontend directly to PostgreSQL.**
-12. **Keep shared configuration inside the repository so every team member can reproduce the environment.**
+Frontend, backend and database are deployed **separately**, so one failing does not take
+down the others. They stay in this one repository; each platform deploys one folder.
 
----
+| Part     | Planned host                  | Notes                                                              |
+| -------- | ----------------------------- | ------------------------------------------------------------------ |
+| Frontend | Vercel                        | Root directory `frontend`, build `npm run build`, set the three `VITE_*` variables. |
+| Backend  | Render (Docker web service)   | Uses `backend.Dockerfile`; variables are entered in the dashboard, not a file. |
+| Database | Supabase (separate project)   | One project per environment.                                       |
 
-# 28. Quick Command Reference
+Before anything goes online:
 
-| Task              | Command                                                        |
-| ----------------- | -------------------------------------------------------------- |
-| Start containers  | `docker compose up -d`                                         |
-| Build + start     | `docker compose up --build -d`                                 |
-| Stop containers   | `docker compose down`                                          |
-| Check status      | `docker compose ps`                                            |
-| All logs          | `docker compose logs -f`                                       |
-| Frontend logs     | `docker compose logs -f frontend`                              |
-| Backend logs      | `docker compose logs -f backend`                               |
-| Database logs     | `docker compose logs -f db`                                    |
-| Django migrations | `docker compose exec backend python manage.py migrate`         |
-| Create migrations | `docker compose exec backend python manage.py makemigrations`  |
-| Django admin user | `docker compose exec backend python manage.py createsuperuser` |
-| Pull latest code  | `git pull origin main`                                         |
-| Check changes     | `git status`                                                   |
-| Create branch     | `git checkout -b feature/<name>`                               |
-| Push branch       | `git push origin feature/<name>`                               |
+- [ ] `DJANGO_DEBUG` unset or `false`; a fresh `DJANGO_SECRET_KEY` for that environment
+- [ ] `DJANGO_ALLOWED_HOSTS` and `CORS_ALLOWED_ORIGINS` set to the real domains
+- [ ] Supabase **Site URL** and **Redirect URLs** set to the deployed frontend address
+- [ ] Custom SMTP configured in Supabase (the built-in sender only emails your own team)
+- [ ] Production container images: no Vite dev server, no source bind mounts, non-root user
+- [ ] Choose the backend region next to the database region; decide how to run the ML models
+- [ ] `docker compose exec backend python manage.py check --deploy` reviewed
+- [ ] Database lock-down SQL applied and verified
 
 ---
 
-# 29. Final Development Principle
+## 15. Known issues (to fix before production)
 
-The repository should be treated as the **single source of truth for the development environment**.
+- The ML libraries are not installed, so the grading engine runs the keyword fallback.
+- Re-evaluating an exam overwrites marks a teacher already reviewed, and the AI mark and
+  the teacher's final mark are not stored separately.
+- A teacher row can be linked to a Supabase account by matching email without checking
+  that the email is verified. Keep "Confirm email" enabled in Supabase.
+- The dashboard runs many queries per request, and the frontend calls
+  `/api/auth/profile/` several times per page load.
+- Input size limits are missing on some request fields.
 
-A new team member should ideally be able to:
+---
 
-```text
-Clone repository
-       ↓
-Configure required environment variables
-       ↓
-docker compose up --build -d
-       ↓
-Run migrations
-       ↓
-Open localhost:5173
-       ↓
-Start development
-```
+## 16. Team rules
 
-No developer should need to manually recreate the project's dependency setup from memory.
-
-As the project evolves, update this README whenever there are major changes to:
-
-* Architecture
-* Docker configuration
-* Frontend dependencies
-* Backend dependencies
-* Database configuration
-* Authentication
-* Environment variables
-* Development workflow
-* Git workflow
-* Deployment configuration
+1. Run the project with Docker Compose.
+2. Never commit secrets; check `git status` before every commit.
+3. Work on a branch created from `pre-production`; one issue per branch.
+4. Add dependencies to `package.json` / `requirements.txt`, then rebuild; do not install packages by hand inside containers.
+5. Run the tests before opening a pull request.
+6. Keep this README and `docs/SUPABASE_SETUP.md` up to date when architecture, environment variables, Docker setup or the deployment changes.

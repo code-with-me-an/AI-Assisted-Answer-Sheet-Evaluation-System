@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from unittest.mock import patch
 from uuid import uuid4
 
 import jwt
@@ -10,7 +11,21 @@ from .models import (
     Evaluation, Examination, ExamStudent, Question,
     ReferenceAnswer, Result, Student, StudentAnswer, Teacher,
 )
+from .services.asag.scoring import calculate_evaluation_scores
 from .services.asag_evaluator import evaluate_answer
+
+
+def fake_evaluate_answer(reference_answer, student_answer, reference_facts=None, max_marks=10.0):
+    """Stand-in for the grading engine: same output shape, fixed result, no models needed."""
+    fact = {
+        'order_index': 0,
+        'fact': 'Polymorphism allows objects of different classes to respond to the same interface',
+        'matched_sentence': student_answer,
+        'similarity': 0.9,
+        'label': 'supported',
+        'probabilities': {'entailment': 0.95, 'neutral': 0.04, 'contradiction': 0.01},
+    }
+    return calculate_evaluation_scores([fact], whole_similarity=0.9, max_marks=max_marks)
 
 
 @override_settings(
@@ -232,7 +247,8 @@ class AutoGradePhase1BackendTests(TestCase):
         self.assertEqual(len(list_res.data), 1)
         self.assertEqual(list_res.data[0]['examination_id'], exam_id)
 
-    def test_evaluation_review_and_finalize_workflow(self):
+    @patch('evaluation.api.views.evaluate_answer', side_effect=fake_evaluate_answer)
+    def test_evaluation_review_and_finalize_workflow(self, mock_evaluate):
         # 1. Create exam
         create_res = self.client_a.post('/api/exams/', {
             'exam_name': 'Computer Science 101',
@@ -269,7 +285,8 @@ class AutoGradePhase1BackendTests(TestCase):
         }
         eval_res = self.client_a.post(f'/api/exams/{exam_id}/evaluate/', eval_payload, format='json')
         self.assertEqual(eval_res.status_code, 200)
-        self.assertGreaterEqual(eval_res.data['aiScore'], 8.0)
+        mock_evaluate.assert_called_once()
+        self.assertEqual(eval_res.data['aiScore'], 9.6)
         self.assertIn('analysis', eval_res.data)
         evaluation_id = eval_res.data['evaluation_id']
 

@@ -4,7 +4,7 @@ WORKDIR /app
 
 # CPU-only PyTorch first. It is huge, rarely changes, and does not depend on
 # requirements.txt, so Docker can reuse this cached layer when requirements.txt changes.
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+RUN pip install --no-cache-dir "torch==2.15.0" --index-url https://download.pytorch.org/whl/cpu
 
 COPY backend/requirements.txt .
 

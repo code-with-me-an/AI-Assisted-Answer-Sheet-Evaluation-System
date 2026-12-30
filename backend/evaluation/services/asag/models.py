@@ -9,6 +9,7 @@ Includes robust fallback for environments without PyTorch / offline execution.
 import logging
 import math
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -108,6 +109,7 @@ class ModelRegistry:
     _nli_model: Any = None
     _sbert_loaded: bool = False
     _nli_loaded: bool = False
+    _load_lock = threading.Lock()
 
     @classmethod
     def get_instance(cls) -> 'ModelRegistry':
@@ -117,30 +119,33 @@ class ModelRegistry:
 
     def get_sbert(self):
         if not self._sbert_loaded:
-            try:
-                from sentence_transformers import SentenceTransformer
-                self._sbert_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
-                self._sbert_loaded = True
-                logger.info("Loaded SentenceTransformer: all-MiniLM-L6-v2")
-            except Exception as e:
-                logger.warning(f"Could not load SentenceTransformer: {e}. Using fallback embedding matcher.")
-                self._sbert_model = None
-                self._sbert_loaded = True
+            with self._load_lock:
+                if not self._sbert_loaded:  # another thread may have loaded it while we waited
+                    try:
+                        from sentence_transformers import SentenceTransformer
+                        self._sbert_model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+                        self._sbert_loaded = True
+                        logger.info("Loaded SentenceTransformer: all-MiniLM-L6-v2")
+                    except Exception as e:
+                        logger.warning(f"Could not load SentenceTransformer: {e}. Using fallback embedding matcher.")
+                        self._sbert_model = None
+                        self._sbert_loaded = True
         return self._sbert_model
 
     def get_nli(self):
         if not self._nli_loaded:
-            try:
-                from sentence_transformers import CrossEncoder
-                self._nli_model = CrossEncoder('cross-encoder/nli-deberta-v3-base')
-                self._nli_loaded = True
-                logger.info("Loaded CrossEncoder: nli-deberta-v3-base")
-            except Exception as e:
-                logger.warning(f"Could not load CrossEncoder: {e}. Using fallback NLI classifier.")
-                self._nli_model = None
-                self._nli_loaded = True
+            with self._load_lock:
+                if not self._nli_loaded:  # another thread may have loaded it while we waited
+                    try:
+                        from sentence_transformers import CrossEncoder
+                        self._nli_model = CrossEncoder('cross-encoder/nli-deberta-v3-base')
+                        self._nli_loaded = True
+                        logger.info("Loaded CrossEncoder: nli-deberta-v3-base")
+                    except Exception as e:
+                        logger.warning(f"Could not load CrossEncoder: {e}. Using fallback NLI classifier.")
+                        self._nli_model = None
+                        self._nli_loaded = True
         return self._nli_model
-
 
 def compute_semantic_similarity(text1: str, text2: str) -> float:
     """

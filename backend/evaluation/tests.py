@@ -177,6 +177,31 @@ class AutoGradePhase1BackendTests(TestCase):
         self.assertTrue(exam.questions.filter(pk=question_pk).exists())
         self.assertEqual(exam.assignments.count(), 1)
 
+    def test_registry_loads_each_model_once_even_with_concurrent_requests(self):
+        import sys
+        import threading
+        import time
+        import types
+        from .services.asag.models import ModelRegistry
+
+        constructed = []
+
+        class FakeSentenceTransformer:
+            def __init__(self, name):
+                time.sleep(0.2)          # a slow load, so the threads overlap
+                constructed.append(name)
+
+        fake_module = types.SimpleNamespace(SentenceTransformer=FakeSentenceTransformer)
+        registry = ModelRegistry()
+        with patch.dict(sys.modules, {'sentence_transformers': fake_module}):
+            threads = [threading.Thread(target=registry.get_sbert) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(len(constructed), 1)
+
     def test_teacher_profile_sync(self):
         res = self.client_a.get('/api/auth/profile/')
         self.assertEqual(res.status_code, 200)

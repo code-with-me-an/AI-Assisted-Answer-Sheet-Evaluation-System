@@ -139,7 +139,10 @@ const QUESTION_TYPES = {
 }
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F']
-
+const SAMPLE_QUESTIONS = [
+    { number: 1, text: 'Explain the layers of the OSI model.', marks: 5, type: 'descriptive', status: 'ok' },
+    { number: 2, text: 'What is normalization? Explain 3NF.', marks: 10, type: 'descriptive', status: 'ok' },
+]
 /* ============================================================
    HELPERS
    ============================================================ */
@@ -474,7 +477,19 @@ function CreateExam() {
         setQpState('processing')
         setProcessingKind('qp')
     }
-
+    const handleQpUpload = (file) => {
+        if (!file) return
+        if (!file.name.toLowerCase().endsWith('.pdf')) {
+            showToast('Please upload a PDF file.', 'error')
+            return
+        }
+    // Dummy result for now. The Hugging Face call will go here.
+        setQpQuestions((prev) => {
+            const start = prev.reduce((max, q) => Math.max(max, q.number), 0)
+            return [...prev, ...SAMPLE_QUESTIONS.map((q, i) => ({ ...q, number: start + i + 1 }))]
+        })
+        showToast('Sample questions added. Please check and edit them.')
+    }
     const resetQpUpload = () => {
         setQpFile(null)
         setQpDocType(null)
@@ -1264,6 +1279,9 @@ function CreateExam() {
                     <Icon name="plus" size={20} />
                     Add New Question
                 </button>
+                <div style={{ marginTop: 16 }}>
+                    <QpUploadZone onFile={handleQpUpload} />
+                </div>
             </div>
         )
     }
